@@ -3,7 +3,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections import deque
 from pathlib import Path
 try:
     import ctypes
@@ -56,10 +58,17 @@ def normalize_resource_target(target_path, include_leading_slash=True):
     return normalized
 
 
+def resolve_resource_target(target_path, same_directory):
+    if not str(target_path or "").strip():
+        return normalize_resource_target(same_directory, include_leading_slash=False)
+    return normalize_resource_target(target_path, include_leading_slash=False)
+
+
 BASE_DIR = resolve_runtime_base_dir()  # 项目根目录
 FONTS_DIR = BASE_DIR / "fonts"  # 字体目录
 ASSETS_DIR = BASE_DIR / "assets"  # 资源目录
 DEFAULT_WINDOW_ICON = ASSETS_DIR / "package.ico"
+ENTRY_SCRIPT_BUNDLE_DIR = "."
 OUTPUT_PATH = Path(r"D:\output")  # 输出目录
 LOG_FILE = ASSETS_DIR / "package_tool.log"  # 日志文件路径
 WINDOW_WIDTH = 1280  # 窗口宽度
@@ -203,18 +212,100 @@ def collect_python_files(project_dir):  # 扫描项目目录下的 Python 文件
         write_log("项目目录不存在，无法扫描 Python 文件", "WARNING")
         return []
     project_dir = Path(project_dir)
-    ignored_dirs = {".git", ".idea", ".venv", "venv", "__pycache__", "node_modules"}
+    ignored_dirs = {
+        ".git",
+        ".idea",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".tox",
+        ".venv",
+        "__pycache__",
+        "build",
+        "dist",
+        "env",
+        "node_modules",
+        "venv",
+    }
     python_files = []
-    for search_path in project_dir.rglob("*.py"):
-        if any(part in ignored_dirs for part in search_path.parts):
-            continue
-        python_files.append(search_path)
+
+    def log_walk_error(error):
+        write_log(f"无法扫描目录 {error.filename or project_dir}: {error}", "WARNING")
+
+    for current_dir, directory_names, file_names in os.walk(
+        project_dir,
+        topdown=True,
+        onerror=log_walk_error,
+    ):
+        directory_names[:] = sorted(
+            name for name in directory_names if name.lower() not in ignored_dirs
+        )
+        python_files.extend(
+            Path(current_dir) / name
+            for name in file_names
+            if name.lower().endswith(".py")
+        )
     python_files = sorted(python_files, key=lambda p: str(p))
     write_log(f"已扫描到 {len(python_files)} 个 Python 文件", "INFO")
     return python_files
 
 
-def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path=None, resources_path=None, onefile=False, fast_mode=False, hide_console=False, reduce_size=False, resource_entries=None):  # 构造 PyInstaller 打包命令
+def find_project_site_packages(project_dir):
+    project_dir = Path(project_dir)
+    environment_roots = []
+    if (project_dir / "pyvenv.cfg").is_file():
+        environment_roots.append(project_dir)
+    if project_dir.is_dir():
+        environment_roots.extend(
+            child
+            for child in project_dir.iterdir()
+            if child.is_dir() and (child / "pyvenv.cfg").is_file()
+        )
+
+    preferred_roots = [
+        root
+        for preferred_name in (".venv", "venv", "env")
+        for root in environment_roots
+        if root.name.lower() == preferred_name
+    ]
+    if preferred_roots:
+        environment_root = preferred_roots[0]
+    elif len(environment_roots) == 1:
+        environment_root = environment_roots[0]
+    elif environment_roots:
+        write_log(
+            "检测到多个项目虚拟环境，无法确定依赖来源；请将要打包的环境命名为 .venv、venv 或 env",
+            "WARNING",
+        )
+        return None
+    else:
+        write_log("项目目录下未发现虚拟环境，将仅使用当前打包环境中的依赖", "INFO")
+        return None
+
+    windows_site_packages = environment_root / "Lib" / "site-packages"
+    if windows_site_packages.is_dir():
+        return windows_site_packages
+    unix_site_package_dirs = sorted((environment_root / "lib").glob("python*/site-packages"))
+    if unix_site_package_dirs:
+        return unix_site_package_dirs[0]
+    write_log(f"虚拟环境中未找到 site-packages: {environment_root}", "WARNING")
+    return None
+
+
+def create_windowed_stdio_runtime_hook(hook_dir):
+    hook_path = Path(hook_dir) / "windowed_stdio_runtime_hook.py"
+    hook_path.write_text(
+        "import os\n"
+        "import sys\n"
+        "if sys.stdout is None:\n"
+        "    sys.stdout = open(os.devnull, 'w')\n"
+        "if sys.stderr is None:\n"
+        "    sys.stderr = open(os.devnull, 'w')\n",
+        encoding="utf-8",
+    )
+    return hook_path
+
+
+def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path=None, resources_path=None, onefile=False, fast_mode=False, hide_console=False, reduce_size=False, resource_entries=None, project_dir=None, runtime_hook_path=None):  # 构造 PyInstaller 打包命令
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
@@ -255,6 +346,12 @@ def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path
                 command.extend(["--add-data", f"{source}{os.pathsep}{packaging_target}"])
     elif resources_path and Path(resources_path).exists():
         command.extend(["--add-data", f"{resources_path}{os.pathsep}resources"])
+    if project_dir:
+        site_packages = find_project_site_packages(project_dir)
+        if site_packages:
+            command.extend(["--paths", str(site_packages)])
+    if runtime_hook_path:
+        command.extend(["--runtime-hook", str(runtime_hook_path)])
     command.extend([str(script) for script in entry_scripts])
     write_log(f"已生成打包命令: {' '.join(command)}", "INFO")
     return command
@@ -273,28 +370,40 @@ def run_pyinstaller(entry_scripts, project_dir, project_name, output_dir, icon_p
         if callable(log_emitter):
             log_emitter(format_log_message(message, level), level)
 
+    last_progress = 0
+
     def emit_progress(value):
+        nonlocal last_progress
+        last_progress = max(last_progress, max(0, min(100, int(value))))
         if callable(progress_emitter):
-            progress_emitter(max(0, min(100, int(value))))
+            progress_emitter(last_progress)
 
     emit_progress(5)
 
-    command = build_pyinstaller_command(
-        pyinstaller_scripts,
-        project_name,
-        output_dir,
-        icon_path,
-        resources_path,
-        onefile,
-        fast_mode=fast_mode,
-        hide_console=hide_console,
-        reduce_size=reduce_size,
-        resource_entries=resource_entries,
-    )
-    emit_log(f"开始在项目目录 {project_dir} 中执行打包", "INFO")
-
-    output_lines = []
+    output_lines = deque(maxlen=2000)
+    runtime_hook_dir = tempfile.TemporaryDirectory(prefix="packpython-runtime-hook-") if hide_console else None
     try:
+        runtime_hook_path = (
+            create_windowed_stdio_runtime_hook(runtime_hook_dir.name)
+            if runtime_hook_dir is not None
+            else None
+        )
+        command = build_pyinstaller_command(
+            pyinstaller_scripts,
+            project_name,
+            output_dir,
+            icon_path,
+            resources_path,
+            onefile,
+            fast_mode=fast_mode,
+            hide_console=hide_console,
+            reduce_size=reduce_size,
+            resource_entries=resource_entries,
+            project_dir=project_dir,
+            runtime_hook_path=runtime_hook_path,
+        )
+        emit_log(f"开始在项目目录 {project_dir} 中执行打包", "INFO")
+
         with subprocess.Popen(
             command,
             cwd=str(project_dir),
@@ -303,7 +412,7 @@ def run_pyinstaller(entry_scripts, project_dir, project_name, output_dir, icon_p
             text=True,
             bufsize=1,
         ) as process:
-            for raw_line in process.stdout:
+            for raw_line in process.stdout: # type: ignore
                 if raw_line is None:
                     continue
                 line = raw_line.rstrip()
@@ -324,6 +433,9 @@ def run_pyinstaller(entry_scripts, project_dir, project_name, output_dir, icon_p
     except FileNotFoundError as exc:
         emit_log(f"调用 PyInstaller 失败: {exc}", "ERROR")
         return None
+    finally:
+        if runtime_hook_dir is not None:
+            runtime_hook_dir.cleanup()
 
     if completed_process.returncode == 0:
         emit_progress(100)
@@ -449,7 +561,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         root_layout.setContentsMargins(16, 16, 16, 16)
         root_layout.setSpacing(10)
 
-        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter = QSplitter(Qt.Horizontal) # type: ignore
         self.splitter.setHandleWidth(8)
         self.splitter.setChildrenCollapsible(False)
 
@@ -484,6 +596,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         file_frame_layout.addWidget(QLabel("已识别的 Python 文件"))
         self.file_list_widget = QListWidget()
         self.file_list_widget.setSelectionMode(QListWidget.MultiSelection)
+        self.file_list_widget.itemDoubleClicked.connect(self.sync_python_file_selection)
         self.file_list_widget.setMinimumHeight(LIST_HEIGHT)
         self.file_list_widget.setMaximumHeight(LIST_HEIGHT)
         file_frame_layout.addWidget(self.file_list_widget)
@@ -520,6 +633,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         left_resources_layout.setContentsMargins(0, 0, 0, 0)
         left_resources_layout.addWidget(QLabel("电脑中的路径"))
         self.resource_source_list = QListWidget()
+        self.resource_source_list.itemDoubleClicked.connect(self.edit_resource_entry)
         self.resource_source_list.setMinimumHeight(TEXT_BOX_HEIGHT)
         self.resource_source_list.setMaximumHeight(TEXT_BOX_HEIGHT)
         left_resources_layout.addWidget(self.resource_source_list)
@@ -529,6 +643,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         right_resources_layout.setContentsMargins(0, 0, 0, 0)
         right_resources_layout.addWidget(QLabel("打包项目中的相对路径"))
         self.resource_target_list = QListWidget()
+        self.resource_target_list.itemDoubleClicked.connect(self.edit_resource_entry)
         self.resource_target_list.setMinimumHeight(TEXT_BOX_HEIGHT)
         self.resource_target_list.setMaximumHeight(TEXT_BOX_HEIGHT)
         right_resources_layout.addWidget(self.resource_target_list)
@@ -545,6 +660,13 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         self.output_path_label = QLabel(str(self.output_dir))
         self.output_path_label.setWordWrap(True)
         output_row.addWidget(self.output_path_label, 1)
+        self.open_output_btn = QPushButton("打开输出目录")
+        self.open_output_btn.clicked.connect(self.open_output_folder)
+        output_row.addWidget(self.open_output_btn)
+        self.clear_temp_btn = QPushButton("清除临时文件")
+        self.clear_temp_btn.clicked.connect(self.clear_packaging_temp_files)
+        self.clear_temp_btn.setToolTip("仅清除输出目录中的 build 和 spec 临时目录，不删除 dist 成品")
+        output_row.addWidget(self.clear_temp_btn)
         left_layout.addLayout(output_row)
 
         name_row = QHBoxLayout()
@@ -601,6 +723,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         self.log_text_view = QPlainTextEdit()
         self.log_text_view.setReadOnly(True)
         self.log_text_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.log_text_view.setMaximumBlockCount(3000)
         self.log_text_view.setPlaceholderText("日志内容会在这里显示")
         self.log_text_view.setFont(QFont(LOG_FONT_NAME, LOG_FONT_SIZE))
         log_layout.addWidget(self.log_text_view)
@@ -615,17 +738,17 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
     def _append_log(self, message):  # 向日志面板追加内容
         hbar = self.log_text_view.horizontalScrollBar()
         vbar = self.log_text_view.verticalScrollBar()
-        horizontal_value = hbar.value()
-        at_bottom = vbar.value() == vbar.maximum()
+        horizontal_value = hbar.value() # type: ignore
+        at_bottom = vbar.value() == vbar.maximum() # type: ignore
         self.log_text_view.appendPlainText(message)
-        hbar.setValue(horizontal_value)
+        hbar.setValue(horizontal_value) # type: ignore
         if at_bottom:
-            self.log_text_view.verticalScrollBar().setValue(self.log_text_view.verticalScrollBar().maximum())
+            self.log_text_view.verticalScrollBar().setValue(self.log_text_view.verticalScrollBar().maximum()) # type: ignore
 
     @pyqtSlot(int)
     def handle_progress(self, value):
         self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(value)
+        self.progress_bar.setValue(max(self.progress_bar.value(), value))
 
     @pyqtSlot(str, str)
     def handle_log_message(self, message, level):  # 在主线程中更新日志面板
@@ -667,8 +790,8 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
             except ValueError:
                 relative_path = str(file_path)
             for index in range(self.file_list_widget.count()):
-                if self.file_list_widget.item(index).text() == relative_path:
-                    self.file_list_widget.item(index).setSelected(True)
+                if self.file_list_widget.item(index).text() == relative_path: # type: ignore
+                    self.file_list_widget.item(index).setSelected(True) # type: ignore
                     break
         self.file_count_label.setText(f"已选择 {len(self.selected_scripts)} 个文件")
         write_log(f"已从 .package 自动选择打包文件: {[str(path) for path in self.selected_scripts]}", "INFO")
@@ -700,6 +823,11 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
             write_log(f"已从 .package 自动添加资源: {added_entries}", "INFO")
             self._append_log(format_log_message(f"已从 .package 自动添加资源: {added_entries}", "INFO"))
         self._refresh_resource_lists()
+
+    def sync_python_file_selection(self, item):
+        selected_items = self.file_list_widget.selectedItems()
+        self.selected_scripts = [self.project_dir / selected_item.text() for selected_item in selected_items]
+        self.file_count_label.setText(f"已选择 {len(self.selected_scripts)} 个文件")
 
     def _load_package_file_settings(self):
         if not self.project_dir or not self.project_dir.exists():
@@ -794,12 +922,53 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
             except ValueError:
                 relative_path = str(file_path)
             for index in range(self.file_list_widget.count()):
-                if self.file_list_widget.item(index).text() == relative_path:
-                    self.file_list_widget.item(index).setSelected(True)
+                if self.file_list_widget.item(index).text() == relative_path: # type: ignore
+                    self.file_list_widget.item(index).setSelected(True) # type: ignore
                     break
         self.file_count_label.setText(f"已选择 {len(self.selected_scripts)} 个文件")
         write_log(f"已选择打包文件: {self.selected_scripts}", "INFO")
         self._append_log(format_log_message(f"已选择打包文件: {self.selected_scripts}", "INFO"))
+
+    def _confirm_packaging_contents(self):
+        project_name = self.project_name_input.text().strip() or self.project_dir.name
+        details = [
+            f"项目目录：{self.project_dir}",
+            f"打包名称：{project_name}",
+            f"输出格式：{'单文件' if self.onefile_checkbox.isChecked() else '目录'}",
+            "",
+            f"Python 文件（{len(self.selected_scripts)}）：",
+        ]
+        details.extend(f"  {script}" for script in self.selected_scripts)
+        details.extend(["", f"资源文件（{len(self.resource_entries)}）："])
+        if self.resource_entries:
+            for source_path, target_path in self.resource_entries:
+                target_display = (
+                    "主 Python 文件同级 (.)"
+                    if target_path == ENTRY_SCRIPT_BUNDLE_DIR
+                    else normalize_resource_target(target_path, include_leading_slash=True)
+                )
+                details.append(f"  {source_path} -> {target_display}")
+        else:
+            details.append("  无")
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("确认打包内容")
+        dialog.setModal(True)
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.addWidget(QLabel("请核对本次打包的 Python 文件和资源文件："))
+        details_view = QPlainTextEdit()
+        details_view.setReadOnly(True)
+        details_view.setPlainText("\n".join(details))
+        details_view.setMinimumSize(620, 320)
+        dialog_layout.addWidget(details_view)
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.button(QDialogButtonBox.Ok).setText("开始打包")
+        button_box.button(QDialogButtonBox.Cancel).setText("取消")
+        button_box.button(QDialogButtonBox.Cancel).setDefault(True)
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(button_box)
+        return dialog.exec_() == QDialog.Accepted
 
     def select_icon_file(self):  # 选择打包图标文件
         icon_file, _ = QFileDialog.getOpenFileName(
@@ -830,9 +999,16 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
     def _refresh_resource_lists(self):
         self.resource_source_list.clear()
         self.resource_target_list.clear()
+        same_directory = ENTRY_SCRIPT_BUNDLE_DIR
         for source_path, target_path in self.resource_entries:
             self.resource_source_list.addItem(source_path)
-            self.resource_target_list.addItem(normalize_resource_target(target_path, include_leading_slash=True))
+            if target_path == same_directory:
+                target_display = "与主 Python 文件同级"
+            elif target_path == ".":
+                target_display = "项目根目录 (.)"
+            else:
+                target_display = normalize_resource_target(target_path, include_leading_slash=True)
+            self.resource_target_list.addItem(target_display)
         if self.resource_entries:
             self.resources_path_label.setText(f"已添加 {len(self.resource_entries)} 个资源")
         else:
@@ -858,8 +1034,10 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         source_label = QLabel(str(selected_resource))
         source_label.setWordWrap(True)
         dialog_layout.addWidget(source_label)
-        dialog_layout.addWidget(QLabel("请输入在打包项目中的相对路径："))
+        same_directory = ENTRY_SCRIPT_BUNDLE_DIR
+        dialog_layout.addWidget(QLabel("请输入在打包项目中的相对路径（留空表示与主 Python 文件同级）："))
         target_input = QLineEdit("/assets")
+        target_input.setPlaceholderText(f"留空时使用：{same_directory}")
         dialog_layout.addWidget(target_input)
         button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         button_box.accepted.connect(dialog.accept)
@@ -870,14 +1048,52 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
             write_log("用户取消了资源确认", "INFO")
             return
 
-        relative_target = normalize_resource_target(target_input.text(), include_leading_slash=False)
-        if not relative_target:
-            relative_target = "assets"
+        relative_target = resolve_resource_target(target_input.text(), same_directory)
 
         self.resource_entries.append((str(selected_resource), relative_target))
         self._refresh_resource_lists()
         write_log(f"已添加资源: {selected_resource} -> {relative_target}", "INFO")
         self._append_log(format_log_message(f"已添加资源: {selected_resource} -> {relative_target}", "INFO"))
+
+    def edit_resource_entry(self, item):
+        resource_index = self.resource_source_list.row(item)
+        if resource_index < 0:
+            resource_index = self.resource_target_list.row(item)
+        if resource_index < 0 or resource_index >= len(self.resource_entries):
+            return
+
+        source_path, target_path = self.resource_entries[resource_index]
+        same_directory = ENTRY_SCRIPT_BUNDLE_DIR
+        dialog = QDialog(self)
+        dialog.setWindowTitle("编辑打包资源")
+        dialog.setModal(True)
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.addWidget(QLabel(f"资源文件：\n{source_path}"))
+        dialog_layout.addWidget(QLabel("打包后的相对目录（留空表示与主 Python 文件同级）："))
+        target_input = QLineEdit()
+        if target_path not in {".", same_directory}:
+            target_input.setText(normalize_resource_target(target_path, include_leading_slash=True))
+        target_input.setPlaceholderText(f"留空时使用：{same_directory}")
+        dialog_layout.addWidget(target_input)
+        remove_checkbox = QCheckBox("从资源列表中删除此资源")
+        dialog_layout.addWidget(remove_checkbox)
+        button_box = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        dialog_layout.addWidget(button_box)
+
+        if dialog.exec_() != QDialog.Accepted:
+            return
+        if remove_checkbox.isChecked():
+            self.resource_entries.pop(resource_index)
+            write_log(f"已从资源列表删除: {source_path}", "INFO")
+            self._append_log(format_log_message(f"已从资源列表删除: {source_path}", "INFO"))
+        else:
+            new_target = resolve_resource_target(target_input.text(), same_directory)
+            self.resource_entries[resource_index] = (source_path, new_target)
+            write_log(f"已更新资源打包目录: {source_path} -> {new_target}", "INFO")
+            self._append_log(format_log_message(f"已更新资源打包目录: {source_path} -> {new_target}", "INFO"))
+        self._refresh_resource_lists()
 
     def select_output_dir(self):  # 选择打包输出目录
         output_dir = QFileDialog.getExistingDirectory(self, "选择打包输出目录", str(OUTPUT_PATH))
@@ -899,10 +1115,13 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         if not self.selected_scripts:
             QMessageBox.critical(self, "错误", "请至少选择一个要打包的 Python 文件")
             return
+        if not self._confirm_packaging_contents():
+            return
         project_name = self.project_name_input.text().strip() or self.project_dir.name
         onefile = self.onefile_checkbox.isChecked()
         reduce_size = self.reduce_size_checkbox.isChecked()
         self.start_btn.setEnabled(False)
+        self.clear_temp_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
 
@@ -935,7 +1154,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
     @pyqtSlot(object)
     def on_packaging_finished(self, result):  # 处理打包任务结束
         self.start_btn.setEnabled(True)
-        self.progress_bar.setValue(100)
+        self.clear_temp_btn.setEnabled(True)
         if result is None:
             QMessageBox.critical(self, "打包失败", "打包过程未完成，请查看日志")
             return
@@ -963,6 +1182,66 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         except Exception as exc:
             write_log(f"打开输出目录失败: {exc}", "WARNING")
             QMessageBox.warning(self, "提示", f"无法打开输出目录：{exc}")
+
+    def clear_packaging_temp_files(self):
+        output_root = self.output_dir.resolve()
+        temporary_paths = [output_root / "build", output_root / "spec"]
+        existing_paths = [
+            path for path in temporary_paths if path.exists() or path.is_symlink()
+        ]
+        if not existing_paths:
+            QMessageBox.information(self, "清除临时文件", "输出目录中没有可清除的临时目录。")
+            return
+
+        confirmation = QMessageBox(self)
+        confirmation.setIcon(QMessageBox.Warning)
+        confirmation.setWindowTitle("清除打包临时文件")
+        confirmation.setText("确认清除以下临时目录？")
+        confirmation.setInformativeText(
+            "\n".join(f"- {path}" for path in existing_paths)
+            + "\n\n不会删除 dist 目录或已生成的程序。"
+        )
+        clear_button = confirmation.addButton("清除", QMessageBox.AcceptRole)
+        cancel_button = confirmation.addButton("取消", QMessageBox.RejectRole)
+        confirmation.setDefaultButton(cancel_button)
+        confirmation.setEscapeButton(cancel_button)
+        confirmation.exec_()
+        if confirmation.clickedButton() != clear_button:
+            return
+
+        removed_paths = []
+        failures = []
+        for path in existing_paths:
+            if path.parent != output_root or path.name not in {"build", "spec"}:
+                failures.append(f"{path}（路径不在允许清理范围内）")
+                continue
+            if path.is_symlink():
+                failures.append(f"{path}（符号链接，已保留）")
+                continue
+            if not path.is_dir():
+                failures.append(f"{path}（不是目录，已保留）")
+                continue
+            try:
+                shutil.rmtree(path)
+            except OSError as exc:
+                failures.append(f"{path}（{exc}）")
+                write_log(f"清理临时目录失败: {path}: {exc}", "ERROR")
+            else:
+                removed_paths.append(path)
+                write_log(f"已清理打包临时目录: {path}", "INFO")
+
+        if failures:
+            QMessageBox.warning(
+                self,
+                "清理未完成",
+                "部分临时目录未能清除：\n" + "\n".join(failures),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "清理完成",
+                "已清除以下临时目录：\n" + "\n".join(str(path) for path in removed_paths),
+            )
 
     def open_log_file(self):  # 打开日志文件以便查看
         try:
