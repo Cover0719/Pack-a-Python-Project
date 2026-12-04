@@ -1,11 +1,15 @@
+import ast
 import datetime
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from collections import deque
+from importlib.machinery import PathFinder
 from pathlib import Path
 try:
     import ctypes
@@ -44,6 +48,15 @@ def resolve_runtime_base_dir():
     return Path(__file__).resolve().parent
 
 
+def resolve_runtime_resource_dir():
+    if getattr(sys, "frozen", False):
+        extraction_dir = getattr(sys, "_MEIPASS", None)
+        if extraction_dir:
+            return Path(extraction_dir).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def normalize_resource_target(target_path, include_leading_slash=True):
     normalized = str(target_path or "").strip().replace("\\", "/")
     normalized = normalized.strip()
@@ -65,12 +78,14 @@ def resolve_resource_target(target_path, same_directory):
 
 
 BASE_DIR = resolve_runtime_base_dir()  # 项目根目录
-FONTS_DIR = BASE_DIR / "fonts"  # 字体目录
-ASSETS_DIR = BASE_DIR / "assets"  # 资源目录
+RESOURCE_DIR = resolve_runtime_resource_dir()
+FONTS_DIR = RESOURCE_DIR / "fonts"  # 打包资源字体目录
+ASSETS_DIR = RESOURCE_DIR / "assets"  # 打包资源目录
 DEFAULT_WINDOW_ICON = ASSETS_DIR / "package.ico"
 ENTRY_SCRIPT_BUNDLE_DIR = "."
 OUTPUT_PATH = Path(r"D:\output")  # 输出目录
-LOG_FILE = ASSETS_DIR / "package_tool.log"  # 日志文件路径
+DEFAULT_PACKAGE_NAME = "PackagedApp"
+LOG_FILE = BASE_DIR / "assets" / "package_tool.log"  # 可写日志文件路径
 WINDOW_WIDTH = 1280  # 窗口宽度
 WINDOW_HEIGHT = 760  # 窗口高度
 LOG_PANEL_WIDTH = 580  # 日志面板宽度
@@ -103,11 +118,11 @@ def get_time():  # 获取当前时间
     return formatted_time
 
 
-def format_log_message(message, level="INFO"):  # 生成统一日志格式
+def format_log_message(message, level):  # 生成统一日志格式
     return f"[{get_time()}][{level}]: {message}"
 
 
-def write_log(message, level="INFO", log_mode_f=1):  # 将步骤信息写入日志文件
+def write_log(message, level, log_mode_f=1):  # 将步骤信息写入日志文件
     if log_mode_f == 0:
         return
     if log_mode_f == 1:
@@ -138,7 +153,7 @@ def load_font_families():
 
 
 def ensure_runtime_dirs():  # 确保资源目录和输出目录存在
-    ASSETS_DIR.mkdir(exist_ok=True)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.mkdir(exist_ok=True)
     if not LOG_FILE.exists():
         with open(LOG_FILE, "w", encoding="utf-8") as f:
@@ -291,6 +306,196 @@ def find_project_site_packages(project_dir):
     return None
 
 
+IMPORT_TO_DISTRIBUTION = {
+    "attr": "attrs",
+    "bs4": "beautifulsoup4",
+    "Crypto": "pycryptodome",
+    "cv2": "opencv-python",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "fitz": "PyMuPDF",
+    "jwt": "PyJWT",
+    "OpenSSL": "pyOpenSSL",
+    "PIL": "Pillow",
+    "serial": "pyserial",
+    "skimage": "scikit-image",
+    "sklearn": "scikit-learn",
+    "win32api": "pywin32",
+    "win32com": "pywin32",
+    "yaml": "PyYAML",
+}
+
+
+def collect_imported_modules(entry_scripts):
+    imported_modules = set()
+    errors = []
+    for script in entry_scripts:
+        try:
+            with tokenize.open(str(script)) as source_file:
+                syntax_tree = ast.parse(source_file.read(), filename=str(script))
+        except (OSError, SyntaxError, UnicodeError) as exc:
+            errors.append(f"{script}: {exc}")
+            continue
+
+        for node in ast.walk(syntax_tree):
+            if isinstance(node, ast.Import):
+                imported_modules.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                imported_modules.add(node.module.split(".", 1)[0])
+    return sorted(imported_modules), errors
+
+
+def _is_site_packages_path(path):
+    package_directory_names = {"site-packages", "dist-packages"}
+    return any(part.lower() in package_directory_names for part in Path(path).parts)
+
+
+def find_missing_imports(entry_scripts, project_dir, site_packages=None):
+    imported_modules, errors = collect_imported_modules(entry_scripts)
+    if errors:
+        return [], errors
+
+    search_paths = [str(Path(project_dir).resolve())]
+    search_paths.extend(
+        str(Path(script).resolve().parent)
+        for script in entry_scripts
+    )
+    search_paths.extend(
+        str(Path(path or os.getcwd()))
+        for path in sys.path
+        if not site_packages or not _is_site_packages_path(path or os.getcwd())
+    )
+    if site_packages:
+        search_paths.append(str(site_packages))
+    search_paths = list(dict.fromkeys(search_paths))
+
+    standard_library = getattr(sys, "stdlib_module_names", set())
+    builtins = set(sys.builtin_module_names)
+    missing_modules = []
+    for module_name in imported_modules:
+        if module_name in standard_library or module_name in builtins:
+            continue
+        try:
+            module_spec = PathFinder.find_spec(module_name, search_paths)
+        except (ImportError, OSError, ValueError) as exc:
+            errors.append(f"检查模块 {module_name} 时失败：{exc}")
+            continue
+        if module_spec is None:
+            missing_modules.append(module_name)
+    return missing_modules, errors
+
+
+def find_project_python_executable(project_site_packages):
+    if project_site_packages:
+        for environment_root in Path(project_site_packages).parents:
+            if not (environment_root / "pyvenv.cfg").is_file():
+                continue
+            executable = (
+                environment_root / "Scripts" / "python.exe"
+                if os.name == "nt"
+                else environment_root / "bin" / "python"
+            )
+            if executable.is_file():
+                return executable
+            break
+    if getattr(sys, "frozen", False):
+        for executable_name in ("python", "python3"):
+            executable = shutil.which(executable_name)
+            if executable:
+                return Path(executable)
+        raise RuntimeError("找不到可用于安装依赖的外部 Python 解释器。")
+    return Path(sys.executable)
+
+
+def resolve_pyinstaller_command_prefix(project_dir, project_site_packages=None):
+    if not getattr(sys, "frozen", False):
+        return [sys.executable]
+    if project_site_packages is None and project_dir:
+        project_site_packages = find_project_site_packages(project_dir)
+
+    candidates = []
+    errors = []
+
+    def add_candidate(prefix):
+        normalized = tuple(os.path.normcase(str(part)) for part in prefix)
+        if normalized not in {
+            tuple(os.path.normcase(str(part)) for part in candidate)
+            for candidate in candidates
+        }:
+            candidates.append(prefix)
+
+    if project_site_packages:
+        try:
+            project_python = find_project_python_executable(project_site_packages)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        else:
+            if Path(project_python).resolve() != Path(sys.executable).resolve():
+                add_candidate([str(project_python)])
+
+    for executable_name in ("py", "python", "python3"):
+        executable = shutil.which(executable_name)
+        if executable:
+            prefix = [executable, "-3"] if executable_name == "py" else [executable]
+            if Path(executable).resolve() != Path(sys.executable).resolve():
+                add_candidate(prefix)
+
+    for prefix in candidates:
+        command = [*prefix, "-m", "PyInstaller", "--version"]
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{prefix[0]}：{exc}")
+            continue
+        if result.returncode == 0:
+            return prefix
+        detail = (result.stderr or result.stdout).strip()
+        if detail:
+            errors.append(f"{prefix[0]}：{detail.splitlines()[-1]}")
+        else:
+            errors.append(f"{prefix[0]}：PyInstaller 检查退出码 {result.returncode}")
+
+    if not candidates:
+        errors.append("PATH 中未发现外部 Python 解释器。")
+    raise RuntimeError(
+        "冻结版程序无法找到可用的 Python/PyInstaller。"
+        "请在项目虚拟环境或系统 Python 中安装 PyInstaller。\n"
+        + "\n".join(errors)
+    )
+
+
+def expected_pyinstaller_output(project_name, output_dir, onefile):
+    executable_name = f"{project_name}{'.exe' if os.name == 'nt' else ''}"
+    if onefile:
+        return Path(output_dir) / executable_name
+    return Path(output_dir) / project_name / executable_name
+
+
+def build_pip_install_command(python_executable, package_names):
+    return [
+        str(python_executable),
+        "-m",
+        "pip",
+        "install",
+        "--disable-pip-version-check",
+        "--quiet",
+        *package_names,
+    ]
+
+
+def format_command_for_clipboard(command):
+    formatter = subprocess.list2cmdline if os.name == "nt" else shlex.join
+    return formatter([str(part) for part in command])
+
+
 def create_windowed_stdio_runtime_hook(hook_dir):
     hook_path = Path(hook_dir) / "windowed_stdio_runtime_hook.py"
     hook_path.write_text(
@@ -305,11 +510,21 @@ def create_windowed_stdio_runtime_hook(hook_dir):
     return hook_path
 
 
-def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path=None, resources_path=None, onefile=False, fast_mode=False, hide_console=False, reduce_size=False, resource_entries=None, project_dir=None, runtime_hook_path=None):  # 构造 PyInstaller 打包命令
+def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path=None, resources_path=None, onefile=False, fast_mode=False, hide_console=False, reduce_size=False, resource_entries=None, project_dir=None, runtime_hook_path=None, python_command_prefix=None):  # 构造 PyInstaller 打包命令
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    project_site_packages = (
+        find_project_site_packages(project_dir)
+        if project_dir
+        else None
+    )
+    if python_command_prefix is None:
+        python_command_prefix = resolve_pyinstaller_command_prefix(
+            project_dir,
+            project_site_packages,
+        )
     command = [
-        sys.executable,
+        *python_command_prefix,
         "-m",
         "PyInstaller",
         "--noconfirm",
@@ -346,10 +561,8 @@ def build_pyinstaller_command(entry_scripts, project_name, output_dir, icon_path
                 command.extend(["--add-data", f"{source}{os.pathsep}{packaging_target}"])
     elif resources_path and Path(resources_path).exists():
         command.extend(["--add-data", f"{resources_path}{os.pathsep}resources"])
-    if project_dir:
-        site_packages = find_project_site_packages(project_dir)
-        if site_packages:
-            command.extend(["--paths", str(site_packages)])
+    if project_site_packages:
+        command.extend(["--paths", str(project_site_packages)])
     if runtime_hook_path:
         command.extend(["--runtime-hook", str(runtime_hook_path)])
     command.extend([str(script) for script in entry_scripts])
@@ -403,6 +616,17 @@ def run_pyinstaller(entry_scripts, project_dir, project_name, output_dir, icon_p
             runtime_hook_path=runtime_hook_path,
         )
         emit_log(f"开始在项目目录 {project_dir} 中执行打包", "INFO")
+        expected_output = expected_pyinstaller_output(
+            project_name,
+            output_dir,
+            onefile,
+        )
+        try:
+            previous_stat = expected_output.stat()
+            previous_signature = (previous_stat.st_size, previous_stat.st_mtime_ns)
+        except FileNotFoundError:
+            previous_signature = None
+        build_started_ns = time.time_ns()
 
         with subprocess.Popen(
             command,
@@ -430,12 +654,39 @@ def run_pyinstaller(entry_scripts, project_dir, project_name, output_dir, icon_p
                 emit_log(line, "INFO")
             returncode = process.wait()
             completed_process = subprocess.CompletedProcess(command, returncode, stdout="\n".join(output_lines), stderr="")
-    except FileNotFoundError as exc:
+    except (OSError, RuntimeError) as exc:
         emit_log(f"调用 PyInstaller 失败: {exc}", "ERROR")
         return None
     finally:
         if runtime_hook_dir is not None:
             runtime_hook_dir.cleanup()
+
+    if completed_process.returncode == 0:
+        try:
+            output_stat = expected_output.stat()
+        except FileNotFoundError:
+            output_stat = None
+        output_signature = (
+            (output_stat.st_size, output_stat.st_mtime_ns)
+            if output_stat is not None and expected_output.is_file()
+            else None
+        )
+        output_is_new = (
+            output_signature is not None
+            and output_stat.st_mtime_ns >= build_started_ns
+            and (previous_signature is None or output_signature != previous_signature)
+        )
+        if not output_is_new:
+            error_message = (
+                "PyInstaller 返回成功，但没有检测到本次生成的输出文件："
+                f"{expected_output}"
+            )
+            completed_process = subprocess.CompletedProcess(
+                command,
+                1,
+                stdout=completed_process.stdout,
+                stderr=error_message,
+            )
 
     if completed_process.returncode == 0:
         emit_progress(100)
@@ -498,6 +749,35 @@ class PackagingWorker(QObject):  # 后台打包线程
         self.finished.emit(result)
 
 
+class DependencyInstallWorker(QObject):
+    finished = pyqtSignal(bool, str)
+
+    def __init__(self, command):
+        super().__init__()
+        self.command = command
+
+    def run(self):
+        try:
+            result = subprocess.run(
+                self.command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            self.finished.emit(False, f"无法启动依赖安装命令：{exc}")
+            return
+
+        output = "\n".join(
+            part.strip()
+            for part in (result.stdout, result.stderr)
+            if part and part.strip()
+        )
+        self.finished.emit(result.returncode == 0, output)
+
+
 class PackageGui(QMainWindow):  # 创建主界面窗口
     def __init__(self):
         super().__init__()
@@ -516,6 +796,9 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         self.resource_entries = []
         self.packaging_thread = None
         self.packaging_worker = None
+        self.dependency_install_thread = None
+        self.dependency_install_worker = None
+        self.dependency_install_packages = []
         self._build_ui()
         write_log("GUI 主窗口已创建", "INFO")
         self._append_log(format_log_message("GUI 主窗口已创建", "INFO"))
@@ -671,8 +954,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
 
         name_row = QHBoxLayout()
         name_row.addWidget(QLabel("打包名称："))
-        default_project_name = BASE_DIR.name if BASE_DIR.exists() else "my_app"
-        self.project_name_input = QLineEdit(default_project_name)
+        self.project_name_input = QLineEdit(DEFAULT_PACKAGE_NAME)
         name_row.addWidget(self.project_name_input, 1)
         self.onefile_checkbox = QCheckBox("生成单文件")
         self.onefile_checkbox.setFont(QFont(BUTTON_FONT_NAME, BUTTON_FONT_SIZE))
@@ -970,11 +1252,106 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         dialog_layout.addWidget(button_box)
         return dialog.exec_() == QDialog.Accepted
 
+    def _prompt_missing_dependencies(self, missing_modules, install_command):
+        details = [
+            "检测到当前检查环境缺少以下模块：",
+            "",
+        ]
+        details.extend(
+            f"{module}  (pip 包：{IMPORT_TO_DISTRIBUTION.get(module, module)})"
+            for module in missing_modules
+        )
+        details.extend(
+            [
+                "",
+                f"安装目标：{install_command[0]}",
+            ]
+        )
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("发现缺失的 Python 库")
+        dialog.setModal(True)
+        dialog_layout = QVBoxLayout(dialog)
+        details_view = QPlainTextEdit()
+        details_view.setReadOnly(True)
+        details_view.setPlainText("\n".join(details))
+        details_view.setMinimumSize(620, 280)
+        dialog_layout.addWidget(details_view)
+
+        button_layout = QHBoxLayout()
+        cancel_button = QPushButton("取消打包")
+        install_button = QPushButton("尝试自动安装")
+        copy_button = QPushButton("复制安装指令")
+        button_layout.addWidget(cancel_button)
+        button_layout.addStretch(1)
+        button_layout.addWidget(install_button)
+        button_layout.addWidget(copy_button)
+        dialog_layout.addLayout(button_layout)
+
+        selected_action = {"value": "cancel"}
+
+        def select_action(action):
+            selected_action["value"] = action
+            dialog.accept()
+
+        cancel_button.clicked.connect(dialog.reject)
+        install_button.clicked.connect(lambda: select_action("install"))
+        copy_button.clicked.connect(lambda: select_action("copy"))
+        dialog.exec_()
+        return selected_action["value"]
+
+    def _start_dependency_install(self, command, package_names):
+        self.start_btn.setEnabled(False)
+        self.clear_temp_btn.setEnabled(False)
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.setFormat("正在尝试安装缺失库...")
+        self.progress_bar.setVisible(True)
+        self.dependency_install_packages = package_names
+
+        self.dependency_install_thread = QThread(self)
+        self.dependency_install_worker = DependencyInstallWorker(command)
+        self.dependency_install_worker.moveToThread(self.dependency_install_thread)
+        self.dependency_install_thread.started.connect(self.dependency_install_worker.run)
+        self.dependency_install_worker.finished.connect(self.on_dependency_install_finished)
+        self.dependency_install_worker.finished.connect(self.dependency_install_thread.quit)
+        self.dependency_install_worker.finished.connect(self.dependency_install_worker.deleteLater)
+        self.dependency_install_thread.finished.connect(self.dependency_install_thread.deleteLater)
+        self.dependency_install_thread.start()
+        write_log(f"已启动依赖安装: {package_names}", "INFO")
+        self._append_log(format_log_message(f"已启动依赖安装: {package_names}", "INFO"))
+
+    @pyqtSlot(bool, str)
+    def on_dependency_install_finished(self, succeeded, output):
+        self.start_btn.setEnabled(True)
+        self.clear_temp_btn.setEnabled(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setFormat("打包进度: %p%")
+        self.progress_bar.setValue(0)
+        self.progress_bar.setVisible(False)
+
+        if succeeded:
+            write_log(f"依赖安装完成: {self.dependency_install_packages}", "SUCCESS")
+            self._append_log(
+                format_log_message(f"依赖安装完成: {self.dependency_install_packages}", "SUCCESS")
+            )
+            self.start_packaging()
+            return
+
+        write_log("自动安装依赖失败", "ERROR")
+        error_details = "\n".join(output.splitlines()[-40:]) if output else "pip 未提供错误详情。"
+        QMessageBox.warning(
+            self,
+            "依赖安装失败",
+            "自动安装未成功，本次打包已停止。\n\n"
+            + error_details
+            + "\n\n可再次开始打包并复制安装指令后手动执行。",
+        )
+
     def select_icon_file(self):  # 选择打包图标文件
         icon_file, _ = QFileDialog.getOpenFileName(
             self,
             "选择图标文件",
-            str(ASSETS_DIR),
+            str(BASE_DIR / "assets"),
             "图标文件 (*.ico);;图片文件 (*.png *.jpg *.jpeg);;所有文件 (*.*)",
         )
         if not icon_file:
@@ -1115,6 +1492,59 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         if not self.selected_scripts:
             QMessageBox.critical(self, "错误", "请至少选择一个要打包的 Python 文件")
             return
+
+        site_packages = find_project_site_packages(self.project_dir)
+        missing_modules, dependency_errors = find_missing_imports(
+            self.selected_scripts,
+            self.project_dir,
+            site_packages,
+        )
+        if dependency_errors:
+            QMessageBox.warning(
+                self,
+                "依赖检查失败",
+                "无法可靠检查所选 Python 文件的依赖，请先修复或检查这些文件：\n\n"
+                + "\n".join(dependency_errors),
+            )
+            return
+        if missing_modules:
+            package_names = sorted(
+                {
+                    IMPORT_TO_DISTRIBUTION.get(module, module)
+                    for module in missing_modules
+                },
+                key=str.lower,
+            )
+            try:
+                python_executable = find_project_python_executable(site_packages)
+            except RuntimeError as exc:
+                QMessageBox.warning(self, "缺少 Python 解释器", str(exc))
+                return
+            install_command = build_pip_install_command(
+                python_executable,
+                package_names,
+            )
+            action = self._prompt_missing_dependencies(
+                missing_modules,
+                install_command,
+            )
+            if action == "copy":
+                command_text = format_command_for_clipboard(install_command)
+                QApplication.clipboard().setText(command_text)
+                QMessageBox.information(
+                    self,
+                    "已复制安装指令",
+                    "安装指令已复制到剪贴板，本次打包已取消。\n\n"
+                    "请在终端执行指令并重新开始打包。",
+                )
+                write_log("已复制缺失依赖安装指令，本次打包已取消", "INFO")
+                return
+            if action == "install":
+                self._start_dependency_install(install_command, package_names)
+                return
+            write_log("用户取消了缺失依赖的打包流程", "INFO")
+            return
+
         if not self._confirm_packaging_contents():
             return
         project_name = self.project_name_input.text().strip() or self.project_dir.name
@@ -1156,6 +1586,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
         self.start_btn.setEnabled(True)
         self.clear_temp_btn.setEnabled(True)
         if result is None:
+            self.progress_bar.setVisible(False)
             QMessageBox.critical(self, "打包失败", "打包过程未完成，请查看日志")
             return
         if result.returncode == 0:
@@ -1169,6 +1600,7 @@ class PackageGui(QMainWindow):  # 创建主界面窗口
             if message_box.clickedButton() == open_button:
                 self.open_output_folder()
         else:
+            self.progress_bar.setVisible(False)
             QMessageBox.critical(self, "打包失败", "打包过程返回了错误，请查看日志")
 
     def open_output_folder(self):

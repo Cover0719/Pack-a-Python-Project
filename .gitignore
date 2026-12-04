@@ -1,5 +1,6 @@
-__pycache__/
-.venv/
-output/
-assets/package_tool.log
-*.log
+/__pycache__/
+/.venv/
+/output/
+/tests/
+/assets/package_tool.log
+/.log
